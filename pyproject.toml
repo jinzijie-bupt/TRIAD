@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "triad"
+version = "1.0.0"
+description = "Training and reading interval answer distributions for moment retrieval and highlight detection"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Zijie Jin" }]
+dependencies = ["torch", "transformers>=4.57", "torchvision", "numpy", "decord"]
+
+[project.optional-dependencies]
+plot = ["matplotlib"]
+
+[tool.setuptools]
+packages = ["triad"]

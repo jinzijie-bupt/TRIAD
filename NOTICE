@@ -1,0 +1,21 @@
+TRIAD
+Copyright 2026-2027 Zijie Jin and the TRIAD authors
+
+Licensed under the Apache License, Version 2.0; see LICENSE.
+
+train/orarl_e1ec91f.patch and the SFT driver in train/sft/ are derived from
+OraRL (https://github.com/HVision-NKU/OraRL, commit e1ec91f), licensed under
+the Apache License, Version 2.0. train/setup_orarl.sh downloads OraRL; it is
+not part of this repository. Its notice is reproduced below.
+
+tests/fixtures/qvh_*: 20 rows of the QVHighlights train annotations and targets
+computed from them (https://github.com/jayleicn/moment_detr), CC BY-NC-SA 4.0.
+
+----------------------------------------------------------------------------
+OraRL
+Copyright 2026 The OraRL Authors
+
+Portions of this software are derived from veRL and other Apache-2.0 upstream
+projects. The derived portions retain their original copyright notices,
+including Copyright 2024 ByteDance Ltd. and/or its affiliates, and are provided
+under the Apache License, Version 2.0.

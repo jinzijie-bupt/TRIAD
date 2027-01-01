@@ -1,0 +1,6 @@
+torch
+transformers>=4.57
+torchvision
+numpy
+decord
+matplotlib   # optional, for demo.py --plot

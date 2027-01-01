@@ -1,0 +1,5 @@
+{"qid": 0, "vid": "video_000", "query": "A man opens a red door.", "relevant_windows": [[10.0, 20.0]], "duration": 60.0, "video": "video_000.mp4"}
+{"qid": 1, "vid": "video_001", "query": "  Two dogs run   across the yard. ", "relevant_windows": [[0.0, 10.0]], "duration": 30.0, "video": "video_001.mp4"}
+{"qid": 2, "vid": "video_002", "query": "The chef slices an onion", "relevant_windows": [[40.0, 50.0]], "duration": 100.0, "video": "video_002.mp4"}
+{"qid": 3, "vid": "video_003", "query": "A girl ties her shoes.", "relevant_windows": [[3.0, 9.0]], "duration": 12.0, "video": "video_003.mp4"}
+{"qid": 4, "vid": "video_004", "query": "People clap.", "relevant_windows": [[5.0, 25.0]], "duration": 480.0, "video": "video_004.mp4"}

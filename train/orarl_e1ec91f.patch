@@ -1,0 +1,1253 @@
+diff --git a/orarl/rewards/adapters/__init__.py b/orarl/rewards/adapters/__init__.py
+index c2db3e8..8b72d52 100644
+--- a/orarl/rewards/adapters/__init__.py
++++ b/orarl/rewards/adapters/__init__.py
+@@ -10,6 +10,7 @@ __all__ = [
+     "spatial_intelligence",
+     "spatial_temporal_grounding",
+     "temporal_grounding",
++    "temporal_grounding_mq",
+     "tracking",
+     "video_qa",
+ ]
+diff --git a/orarl/rewards/adapters/temporal_grounding_mq.py b/orarl/rewards/adapters/temporal_grounding_mq.py
+new file mode 100644
+index 0000000..347bcef
+--- /dev/null
++++ b/orarl/rewards/adapters/temporal_grounding_mq.py
+@@ -0,0 +1,226 @@
++"""Multi-query temporal-grounding reward and target builder.
++
++Used for the paragraph rows of the first SFT stage: one video and K (2..8) numbered queries, answered as
++``<answer>
++1: s_1 to e_1
++...
++K: s_K to e_K
++</answer>``.
++
++Ground truth: a JSON object string ``{"mq_spans": [[s_1, e_1], ..., [s_K, e_K]]}`` (list order = query numbering 1..K),
++or a bare JSON list of K >= 2 pairs on rows whose ``problem_type`` is ``temporal_grounding_mq`` (so a multi-window
++single-query label is never read as multi-query).
++
++Scoring (``mq_format_mode="all"``, default):
++    format_all = 1  iff every index 1..K appears exactly once, every line parses, and s_k <= e_k for every k
++    iou_k      = temporal IoU of line k vs span k            (0 if format_all = 0)
++    overall    = mean_k iou_k * format_all
++Rows whose ground truth is not a multi-query label are delegated unchanged to ``temporal_grounding``, so single-query
++rows (all RL rows) score exactly as upstream. The router registers this module for the temporal-grounding family.
++Per-query telemetry (every value a finite float): ``mq_k``, ``mq_format_all``, ``mq_fmt_partial``, ``mq_locate``,
++``mq_iou_q{k}``, ``mq_overall_q{k}`` with 0-based k < K.
++"""
++
++from __future__ import annotations
++
++import json
++import re
++from collections.abc import Mapping, Sequence
++from typing import Any, Optional
++
++from ..types import RewardContractError
++from . import temporal_grounding as _sq
++from ._common import _CANONICAL_ANSWER_RE, finite_float, ground_truth, interval_iou
++
++REWARD_NAME = "temporal_grounding_mq"
++REWARD_TYPE = "batch"
++
++MQ_GT_KEY = "mq_spans"
++MQ_PROBLEM_TYPE = "temporal_grounding_mq"  # rows typed so may use a bare list of pairs as ground truth
++MQ_K_MIN = 2
++MQ_K_MAX = 8
++FORMAT_MODES = ("all", "per_line")
++
++_NUMBER = r"[-+]?(?:\d+(?:\.\d+)?|\.\d+)"
++# One answer line: "k: start to end" (horizontal whitespace only; lines are split on "\n").
++_LINE_RE = re.compile(
++    rf"\A[ \t]*(\d+)[ \t]*:[ \t]*({_NUMBER})[ \t]+(?:to|and)[ \t]+({_NUMBER})[ \t]*\Z",
++    flags=re.IGNORECASE,
++)
++
++
++def _is_mq_problem_type(problem_type: Any) -> bool:
++    return re.sub(r"[^a-z0-9]+", "_", str(problem_type or "").strip().lower()).strip("_") == MQ_PROBLEM_TYPE
++
++
++def mq_spans_from_ground_truth(value: Any, problem_type: Any = None) -> Optional[list[list[float]]]:
++    """Return the K spans of an MQ ground truth, or None for a single-query label.
++
++    A payload that announces ``mq_spans`` (or a bare list of pairs on a ``temporal_grounding_mq``
++    row) but is malformed raises instead of silently falling back to the single-query scorer.
++    """
++
++    typed_mq = _is_mq_problem_type(problem_type)
++    payload = value
++    if isinstance(value, (str, bytes)):
++        text = (value.decode("utf-8") if isinstance(value, bytes) else value).strip()
++        if MQ_GT_KEY not in text and not (typed_mq and text.startswith("[")):
++            return None
++        try:
++            payload = json.loads(text)
++        except (TypeError, ValueError) as error:
++            raise RewardContractError(f"MQ ground truth is not valid JSON: {text[:120]!r}") from error
++    if isinstance(payload, Mapping) and MQ_GT_KEY in payload:
++        raw = payload[MQ_GT_KEY]
++    elif typed_mq and isinstance(payload, Sequence) and not isinstance(payload, (str, bytes)):
++        raw = payload
++    else:
++        return None
++    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
++        raise RewardContractError("mq_spans must be a list of [start, end] pairs.")
++    if not MQ_K_MIN <= len(raw) <= MQ_K_MAX:
++        raise RewardContractError(f"mq_spans needs {MQ_K_MIN}..{MQ_K_MAX} spans, got {len(raw)}.")
++    spans: list[list[float]] = []
++    for pair in raw:
++        if not isinstance(pair, Sequence) or isinstance(pair, (str, bytes)) or len(pair) != 2:
++            raise RewardContractError(f"bad mq span {pair!r}")
++        start, end = finite_float(pair[0]), finite_float(pair[1])
++        if start is None or end is None:
++            raise RewardContractError(f"non-finite mq span {pair!r}")
++        spans.append([float(start), float(end)])
++    return spans
++
++
++def parse_mq_answer(text: Any, k_expected: int) -> dict[str, Any]:
++    """Strictly parse a K-line answer.
++
++    Returns a dict with
++      ok          bool  (format_all)
++      spans       {k (1-based): [s, e]}      lines with a valid unique index and s <= e
++      char_spans  {k (1-based): (c0, c1)}    offsets of "s to e" (start of s .. end of e) in ``text``
++      reason      "" | no_answer_block | bad_line | index_out_of_range | duplicate_index |
++                  missing_index | start_after_end
++    ``spans``/``char_spans`` are filled leniently (diagnostics, per-line mode) even when ok=False.
++    """
++
++    out: dict[str, Any] = {"ok": False, "spans": {}, "char_spans": {}, "reason": ""}
++    source = str(text or "")
++    match = _CANONICAL_ANSWER_RE.fullmatch(source)
++    if match is None or not match.group(1).strip():
++        out["reason"] = "no_answer_block"
++        return out
++    payload, base = match.group(1), match.start(1)
++    seen: dict[int, int] = {}
++    reason = ""
++    position = 0
++    for raw_line in payload.split("\n"):
++        line_start = position
++        position += len(raw_line) + 1
++        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
++        if not line.strip():
++            continue
++        line_match = _LINE_RE.fullmatch(line)
++        if line_match is None:
++            reason = reason or "bad_line"
++            continue
++        index = int(line_match.group(1))
++        start, end = float(line_match.group(2)), float(line_match.group(3))
++        seen[index] = seen.get(index, 0) + 1
++        if not 1 <= index <= k_expected:
++            reason = reason or "index_out_of_range"
++            continue
++        if start > end:
++            reason = reason or "start_after_end"
++            continue
++        out["spans"][index] = [start, end]
++        out["char_spans"][index] = (base + line_start + line_match.start(2), base + line_start + line_match.end(3))
++    duplicates = [index for index, count in seen.items() if count > 1]
++    for index in duplicates:  # an index answered twice is not "exactly once": invalid in every mode
++        out["spans"].pop(index, None)
++        out["char_spans"].pop(index, None)
++    if duplicates:
++        reason = reason or "duplicate_index"
++    if any(index not in seen for index in range(1, k_expected + 1)):
++        reason = reason or "missing_index"
++    out["reason"] = reason
++    out["ok"] = not reason and len(out["spans"]) == k_expected
++    return out
++
++
++def _score_mq(response: Any, spans: list[list[float]], format_mode: str) -> dict[str, float]:
++    k_total = len(spans)
++    parsed = parse_mq_answer(response, k_total)
++    format_all = 1.0 if parsed["ok"] else 0.0
++    block_ok = parsed["reason"] != "no_answer_block"
++    ious, overalls = [], []
++    for k in range(k_total):
++        predicted = parsed["spans"].get(k + 1)
++        line_ok = predicted is not None
++        if format_mode == "all":
++            iou = interval_iou(predicted, spans[k]) if (format_all and line_ok) else 0.0
++            overall = iou * format_all
++        else:  # per_line: a clean answer block is still required, each line stands on its own
++            iou = interval_iou(predicted, spans[k]) if (block_ok and line_ok) else 0.0
++            overall = iou
++        ious.append(float(iou))
++        overalls.append(float(overall))
++    result: dict[str, float] = {
++        "overall": float(sum(overalls) / k_total),
++        "iou": float(sum(ious) / k_total),
++        "format": format_all,
++        "mq_k": float(k_total),
++        "mq_format_all": format_all,
++        "mq_fmt_partial": float(len(parsed["spans"]) / k_total),
++        # 1 = the answer lines of this row can be mapped to response tokens
++        # ("all": only fully formatted rows; "per_line": any parsed line inside a clean block).
++        "mq_locate": float(bool(format_all) or (format_mode == "per_line" and block_ok and bool(parsed["spans"]))),
++    }
++    for k in range(k_total):
++        result[f"mq_iou_q{k}"] = ious[k]
++        result[f"mq_overall_q{k}"] = overalls[k]
++    return result
++
++
++def compute_score(
++    batch: list[dict[str, Any]],
++    **kwargs: Any,
++) -> list[dict[str, float]]:
++    """Score MQ rows; delegate every single-query row to ``temporal_grounding``."""
++
++    format_mode = str(kwargs.pop("mq_format_mode", "all"))
++    if format_mode not in FORMAT_MODES:
++        raise RewardContractError(f"mq_format_mode must be one of {FORMAT_MODES}, got {format_mode!r}.")
++    results: list[Optional[dict[str, float]]] = [None] * len(batch)
++    single_index: list[int] = []
++    single_rows: list[dict[str, Any]] = []
++    for index, item in enumerate(batch):
++        spans = mq_spans_from_ground_truth(ground_truth(item), item.get("problem_type"))
++        if spans is None:
++            single_index.append(index)
++            single_rows.append(item)
++            continue
++        results[index] = _score_mq(item.get("response"), spans, format_mode)
++    if single_rows:
++        for index, score in zip(single_index, _sq.compute_score(single_rows, **kwargs)):
++            results[index] = score
++    if any(score is None for score in results):
++        raise RewardContractError("temporal_grounding_mq left a row unscored.")
++    return [score for score in results if score is not None]
++
++
++def build_oracle_response_from_ground_truth(
++    ground_truth: Any,
++    extra: Any = None,
++) -> str:
++    """K numbered GT lines in one answer block; single-query labels use the original builder."""
++
++    problem_type = extra.get("problem_type") if isinstance(extra, Mapping) else extra
++    spans = mq_spans_from_ground_truth(ground_truth, problem_type)
++    if spans is None:
++        return _sq.build_oracle_response_from_ground_truth(ground_truth, extra)
++    lines = []
++    for k, (start, end) in enumerate(spans, start=1):
++        if start > end:
++            start, end = end, start
++        lines.append(f"{k}: {start:g} {_sq.RESPONSE_SEPARATOR} {end:g}")
++    return "<answer>\n" + "\n".join(lines) + "\n</answer>"
+diff --git a/orarl/rewards/router.py b/orarl/rewards/router.py
+index 7aa78b0..8cdc08e 100644
+--- a/orarl/rewards/router.py
++++ b/orarl/rewards/router.py
+@@ -26,7 +26,9 @@ REWARD_TYPE = "batch"
+ 
+ DEFAULT_MODULE_PATHS: Mapping[TaskFamily, str] = MappingProxyType(
+     {
+-        TaskFamily.TEMPORAL_GROUNDING: ("orarl.rewards.adapters.temporal_grounding"),
++        # multi-query rows are scored by temporal_grounding_mq; every single-query row is passed on unchanged
++        # to orarl.rewards.adapters.temporal_grounding
++        TaskFamily.TEMPORAL_GROUNDING: ("orarl.rewards.adapters.temporal_grounding_mq"),
+         TaskFamily.TRACKING: "orarl.rewards.adapters.tracking",
+         TaskFamily.SEGMENTATION: "orarl.rewards.adapters.segmentation",
+         TaskFamily.SPATIAL_GROUNDING: ("orarl.rewards.adapters.spatial_grounding"),
+@@ -66,6 +68,7 @@ _register_aliases(
+     "moment retrieval",
+     "temporal localization",
+     "video temporal grounding",
++    "temporal_grounding_mq",
+ )
+ _register_aliases(
+     TaskFamily.TRACKING,
+diff --git a/tests/test_source_sampling.py b/tests/test_source_sampling.py
+new file mode 100644
+index 0000000..d29acab
+--- /dev/null
++++ b/tests/test_source_sampling.py
+@@ -0,0 +1,124 @@
++# -*- coding: utf-8 -*-
++"""verl.utils.source_sampling: two-level sampling (dataset share alpha_d x within-dataset weight beta_i)."""
++import json
++
++import pytest
++import torch
++
++from verl.utils import source_sampling as S
++
++
++def _r(src, pt="temporal_grounding", ans=(10, 20), dur=100.0):
++    return {"source": src, "problem_type": pt, "answer": json.dumps(list(ans)), "duration": dur}
++
++
++def test_domains_and_beta_four_classes():
++    assert S.row_domain(_r("tacos_shift")) == "tacos" and S.row_beta(_r("tacos")) == 1.0
++    assert S.row_domain(_r("qvh_list", pt="temporal_grounding_mq")) == "qvh"
++    assert S.row_domain(_r("anet_tight")) == "anet" and S.row_beta(_r("anet", ans=(10, 19))) == 2.0  # 9% < 10%
++    assert S.row_beta(_r("anet", ans=(10, 20))) == 1.0  # exactly 10% is not short
++    assert S.row_beta(_r("anet_tight", ans=(0, 5))) == 2.0  # any ActivityNet single-query row counts
++    assert S.row_beta(_r("anet_mq", pt="temporal_grounding_mq", ans=(1, 2))) == 1.0
++    assert S.row_domain(_r("sta")) == "sta" and S.row_domain(_r("replay_tl100k_didemo")) == "replay"
++    assert S.row_domain(_r("foo")) == "other"
++    with pytest.raises(ValueError):
++        S.row_domain(_r("anet_para", pt="temporal_grounding_paragraph"))
++
++
++def test_alpha_default_and_override():
++    a = S.compute_alpha({"anet": 100, "qvh": 100, "tacos": 100, "sta": 100})
++    assert a["qvh"] == pytest.approx(1.5 / 4.0) and a["tacos"] == pytest.approx(0.5 / 4.0) and a["anet"] == pytest.approx(0.25)
++    assert sum(a.values()) == pytest.approx(1.0)
++    b = S.compute_alpha({"anet": 10, "sta": 30}, '{"anet": 3, "sta": 1, "qvh": 9}')
++    assert b == pytest.approx({"anet": 0.75, "sta": 0.25})
++    with pytest.raises(ValueError):
++        S.compute_alpha({"anet": 10, "sta": 30}, '{"anet": 1}')
++
++
++def test_two_level_beta_does_not_change_domain_quota():
++    rows = ([_r("anet", ans=(0, 5))] * 50 + [_r("anet", ans=(0, 50))] * 150  # 200 ActivityNet rows, 50 short
++            + [_r("tacos")] * 100 + [_r("qvh")] * 100 + [_r("sta")] * 100)
++    p, info = S.compute_probs(rows)
++    assert float(p.sum()) == pytest.approx(1.0)
++    dom = info["dom"]
++    share = {d: float(sum(pi for pi, di in zip(p.tolist(), dom) if di == d)) for d in info["alpha"]}
++    # alpha proportional to n*m: anet 200, tacos 50, qvh 150, sta 100 => /500
++    assert share == pytest.approx({"anet": 0.4, "tacos": 0.1, "qvh": 0.3, "sta": 0.2})
++    # within ActivityNet: 50 short rows x2 => 100/(100+150) = 0.4 of its share
++    short_share = float(sum(pi for pi, sh in zip(p.tolist(), info["short"]) if sh)) / share["anet"]
++    assert short_share == pytest.approx(0.4)
++    s = S.SourceWeightedSampler(p, info, seed=3, num_samples=200000)
++    list(iter(s))
++    m = s.sampling_metrics()
++    for d, e in share.items():
++        assert m[f"source_sample/got_share_{d}"] == pytest.approx(e, abs=0.005)
++    assert m["source_sample/got_anet_short_share_in_anet"] == pytest.approx(0.4, abs=0.006)
++    assert m["source_sample/anet_short_share_in_anet"] == pytest.approx(0.4)
++
++
++def test_seed_reproducible_and_epochs_differ():
++    rows = [_r("anet", ans=(0, i % 30 + 1)) for i in range(500)] + [_r("qvh")] * 500
++    p, info = S.compute_probs(rows)
++    a, b = S.SourceWeightedSampler(p, info, seed=1001), S.SourceWeightedSampler(p, info, seed=1001)
++    e0 = list(iter(a))
++    assert e0 == list(iter(b))
++    assert list(iter(a)) != e0
++    assert S.SourceWeightedSampler(p, info, seed=1002).indices(0) != e0
++
++
++def test_multi_rank_consistent():
++    rows = [_r("tacos"), _r("qvh"), _r("anet", ans=(0, 3)), _r("sta")] * 50
++    seqs = []
++    for _rank in range(4):
++        p, info = S.compute_probs(rows)
++        seqs.append(S.SourceWeightedSampler(p, info, seed=1001).indices(3))
++    assert all(s == seqs[0] for s in seqs)
++
++
++def test_resume_state():
++    rows = [_r("anet", ans=(0, i % 30 + 1)) for i in range(300)]
++    p, info = S.compute_probs(rows)
++    a = S.SourceWeightedSampler(p, info, seed=5)
++    it = iter(a)
++    first = [next(it) for _ in range(120)]
++    sd = a.state_dict()
++    b = S.SourceWeightedSampler(p, info, seed=5)
++    b.load_state_dict(sd)
++    assert list(iter(b)) == list(it)
++    assert first == a.indices(0)[:120]
++    with pytest.raises(ValueError):
++        S.SourceWeightedSampler(p, info, seed=6).load_state_dict(sd)
++
++
++def test_switch():
++    assert S.enabled({}) is False and S.enabled({"VERL_SOURCE_SAMPLE_WEIGHTS": "1"}) is True
++    with pytest.raises(ValueError):
++        S.enabled({"VERL_SOURCE_SAMPLE_WEIGHTS": "maybe"})
++
++
++def test_stateful_dataloader_integration():
++    from torch.utils.data import RandomSampler
++    from torchdata.stateful_dataloader import StatefulDataLoader
++
++    class DS(torch.utils.data.Dataset):
++        def __init__(self, rows):
++            self.dataset = rows
++
++        def __len__(self):
++            return len(self.dataset)
++
++        def __getitem__(self, i):
++            return {"i": torch.tensor(i)}
++
++    ds = DS([_r("tacos"), _r("qvh")] * 8)
++    s = S.make_sampler(ds, seed=1001)
++    dl = StatefulDataLoader(ds, batch_size=4, sampler=s, drop_last=True)
++    got = [b["i"].tolist() for b in dl]
++    assert sum(len(x) for x in got) == 16 and dl.state_dict() is not None and not isinstance(s, RandomSampler)
++
++
++def test_build_tags_are_ignored():
++    # pools that still carry a build tag in front of the dataset name give the same datasets and weights
++    for plain, tagged in (("anet", "ab1_anet"), ("sta", "ab1_sta"), ("qvh", "ab1_qvh")):
++        assert S.row_domain(_r(plain)) == S.row_domain(_r(tagged)) == plain
++    assert S.row_beta(_r("ab1_anet", ans=(0, 5))) == S.row_beta(_r("anet", ans=(0, 5))) == 2.0
+diff --git a/tests/test_video_block_sampler.py b/tests/test_video_block_sampler.py
+new file mode 100644
+index 0000000..74f1af2
+--- /dev/null
++++ b/tests/test_video_block_sampler.py
+@@ -0,0 +1,72 @@
++# -*- coding: utf-8 -*-
++"""verl.utils.video_block_sampler: rows of one video are served next to each other (blocks of at most K rows)."""
++import json
++from collections import Counter
++
++import pytest
++
++from verl.utils import video_block_sampler as V
++
++
++def _vids(sizes):
++    return [f"v{j}" for j, n in enumerate(sizes) for _ in range(n)]
++
++
++def _blocks(vids, idx):
++    out, cur = [], []
++    for i in idx:
++        if cur and vids[i] != vids[cur[-1]]:
++            out.append(cur)
++            cur = []
++        cur.append(i)
++    return out + ([cur] if cur else [])
++
++
++def test_switches():
++    assert not V.enabled({}) and V.k_rows({V.ENV_K: "8"}) == 8 and V.enabled({V.ENV_K: "8"})
++    assert V.weights_enabled({V.ENV_W: "1"}) and not V.weights_enabled({V.ENV_W: "0"}) and not V.weights_enabled({})
++
++
++def test_unweighted_every_row_once_in_blocks():
++    vids = _vids([1, 3, 8, 9, 20, 2])
++    s = V.VideoBlockSampler(vids, K=8, seed=1001)
++    idx = s.indices(0)
++    assert sorted(idx) == list(range(len(vids)))
++    assert all(len(b) <= 8 for b in _blocks(vids, idx))
++    # a video with n rows is cut into ceil(n / K) blocks (adjacent blocks of one video may touch)
++    assert s.indices(0) == idx and s.indices(1) != idx
++
++
++def test_weighted_draws_are_whole_blocks_and_reproducible():
++    vids = _vids([1, 3, 8, 9, 20, 2])
++    p = [1.0 / len(vids)] * len(vids)
++    s = V.VideoBlockSampler(vids, K=8, seed=7, probs=p, num_samples=400)
++    idx = s.indices(0)
++    assert len(idx) == 400 and s.indices(0) == idx
++    for b in _blocks(vids, idx)[:-1]:
++        n = Counter(vids)[vids[b[0]]]
++        assert len(b) % min(8, n) == 0 and len(b) >= min(8, n)
++
++
++def test_row_probs_shares_and_short_beta():
++    def r(src, ans=(10, 20), dur=100.0, pt="temporal_grounding"):
++        return {"source": src, "problem_type": pt, "answer": json.dumps(list(ans)), "duration": dur}
++
++    rows = [r("anet"), r("anet", ans=(0, 5)), r("qvh"), r("qvh"), r("sta"), r("anet_para", pt="temporal_grounding_mq")]
++    p, dom, alpha = V.row_probs(rows)
++    assert dom == ["anet", "anet", "qvh", "qvh", "sta", "anet"]
++    assert sum(p) == pytest.approx(1.0)
++    assert alpha["qvh"] == pytest.approx(2 * 1.5 / (3 + 2 * 1.5 + 1))
++    assert p[1] == pytest.approx(2 * p[0]) and p[5] == pytest.approx(p[0])
++
++
++def test_resume_state():
++    vids = _vids([3, 8, 9])
++    a = V.VideoBlockSampler(vids, K=8, seed=3)
++    it = iter(a)
++    first = [next(it) for _ in range(5)]
++    b = V.VideoBlockSampler(vids, K=8, seed=3)
++    b.load_state_dict(a.state_dict())
++    assert first + list(b) == a.indices(0)
++    with pytest.raises(ValueError):
++        V.VideoBlockSampler(vids, K=4, seed=3).load_state_dict(a.state_dict())
+diff --git a/verl/protocol.py b/verl/protocol.py
+index 05cc0a5..63d0fd9 100755
+--- a/verl/protocol.py
++++ b/verl/protocol.py
+@@ -146,6 +146,25 @@ def fold_batch_dim(data: "DataProto", new_batch_size: int):
+     return DataProto(batch=tensor, non_tensor_batch=non_tensor, meta_info=data.meta_info)
+ 
+ 
++def _nt_ragged_rows_1d(value):
++    """A collated non-tensor column becomes a 2-D object array when every row of one loader chunk holds a list of
++    the same length; other chunks stay 1-D and np.concatenate raises. Only when the parts disagree in their trailing
++    shape, every part with ndim > 1 is turned into a 1-D object array of row lists (the element type of the 1-D parts).
++    Otherwise the parts are returned unchanged."""
++    shapes = {tuple(getattr(v, "shape", (0,))[1:]) for v in value}
++    if len(shapes) <= 1:
++        return value
++    out = []
++    for v in value:
++        if isinstance(v, np.ndarray) and v.ndim > 1:
++            r = np.empty(v.shape[0], dtype=object)
++            for i in range(v.shape[0]):
++                r[i] = v[i].tolist()
++            v = r
++        out.append(v)
++    return out
++
++
+ def collate_fn(data_items: list["DataProtoItem"]):
+     batch = []
+     non_tensor_batch = []
+@@ -605,6 +624,7 @@ class DataProto:
+         new_batch = torch.cat(batch_lst, dim=0) if batch_lst[0] is not None else None
+         non_tensor_batch = batch_collate([d.non_tensor_batch for d in data])
+         for key, value in non_tensor_batch.items():
++            value = _nt_ragged_rows_1d(value)
+             non_tensor_batch[key] = np.concatenate(value, axis=0)
+ 
+         return DataProto(batch=new_batch, non_tensor_batch=non_tensor_batch, meta_info=data[0].meta_info)
+diff --git a/verl/trainer/data_loader.py b/verl/trainer/data_loader.py
+index c5dfdb9..2e79b91 100755
+--- a/verl/trainer/data_loader.py
++++ b/verl/trainer/data_loader.py
+@@ -19,6 +19,7 @@ from torch.utils.data import RandomSampler, SequentialSampler
+ from torchdata.stateful_dataloader import StatefulDataLoader
+ from transformers import AutoConfig, PreTrainedTokenizer, ProcessorMixin
+ 
++from ..utils import source_sampling, video_block_sampler
+ from ..utils.dataset import RLHFDataset, TaskGroupedBatchSampler, collate_fn
+ from .config import DataConfig
+ 
+@@ -73,6 +74,8 @@ def create_dataloader(
+         train_batch_size = config.rollout_batch_size
+ 
+     if config.group_by_task:
++        if source_sampling.enabled():
++            raise ValueError(f"{source_sampling.ENV}=1 needs data.group_by_task=false")
+         batch_sampler = TaskGroupedBatchSampler(
+             dataset=train_dataset,
+             batch_size=train_batch_size,
+@@ -89,12 +92,16 @@ def create_dataloader(
+             pin_memory=False,
+         )
+     else:
+-        if config.shuffle:
++        if source_sampling.enabled():  # per-row weights, drawn with replacement (seed = data.seed)
++            sampler = source_sampling.make_sampler(train_dataset, config.seed)
++        elif config.shuffle:
+             train_dataloader_generator = torch.Generator()
+             train_dataloader_generator.manual_seed(config.seed)
+             sampler = RandomSampler(data_source=train_dataset, generator=train_dataloader_generator)
+         else:
+             sampler = SequentialSampler(data_source=train_dataset)
++        if video_block_sampler.enabled():  # SFT stages: rows of one video in consecutive positions
++            sampler = video_block_sampler.make_sampler(train_dataset, config)
+ 
+         train_dataloader = StatefulDataLoader(
+             dataset=train_dataset,
+diff --git a/verl/trainer/ray_trainer.py b/verl/trainer/ray_trainer.py
+index 16e5760..0b6e473 100755
+--- a/verl/trainer/ray_trainer.py
++++ b/verl/trainer/ray_trainer.py
+@@ -2110,6 +2110,9 @@ class RayPPOTrainer:
+             metrics.update(compute_data_metrics(batch=batch, use_critic=self.use_critic))
+             metrics.update(compute_timing_metrics(batch=batch, timing_raw=timing_raw))
+             metrics.update(compute_throughout_metrics(batch=batch, timing_raw=timing_raw, num_gpus=num_gpus))
++            _sampler = getattr(self.train_dataloader, "sampler", None)  # per-source sampling shares
++            if hasattr(_sampler, "sampling_metrics"):
++                metrics.update(_sampler.sampling_metrics())
+ 
+             # Best-train ckpt: track every step (decoupled from save_freq) and
+             # save model-only into a side dir when smoothed reward improves.
+diff --git a/verl/utils/dataset.py b/verl/utils/dataset.py
+index 7fab266..6b41d0b 100644
+--- a/verl/utils/dataset.py
++++ b/verl/utils/dataset.py
+@@ -41,6 +41,40 @@ from .multimodal_contract import (
+ )
+ from .prompt_template import build_prompt
+ 
++
++# Cap the decoding threads of every decord.VideoReader built after this import (qwen_vl_utils looks the class up
++# at call time). An explicit num_threads is kept; otherwise ORARL_DECORD_THREADS (default 2). Speed/robustness
++# only: many data-loader workers each opening a reader with one thread per core exhausted the thread limit.
++def _install_decord_thread_cap() -> None:
++    try:
++        import decord
++    except ImportError:
++        return
++    if getattr(decord.VideoReader, "_orarl_decord_cap", False):
++        return
++    try:
++        cap = int(os.environ.get("ORARL_DECORD_THREADS", "2"))
++    except ValueError:
++        cap = 2
++    inner = decord.VideoReader
++
++    def VideoReader(*args: Any, **kwargs: Any):
++        if "num_threads" not in kwargs and len(args) < 5:
++            kwargs["num_threads"] = cap
++        return inner(*args, **kwargs)
++
++    for _attr in ("__name__", "__qualname__", "__doc__", "__module__"):
++        try:
++            setattr(VideoReader, _attr, getattr(inner, _attr))
++        except (AttributeError, TypeError):
++            pass
++    VideoReader.__wrapped__ = inner  # type: ignore[attr-defined]
++    VideoReader._orarl_decord_cap = cap  # type: ignore[attr-defined]
++    decord.VideoReader = VideoReader
++
++
++_install_decord_thread_cap()
++
+ try:
+     _FETCH_VIDEO_PARAM_NAMES = frozenset(inspect.signature(fetch_video).parameters)
+ except (TypeError, ValueError):
+@@ -109,6 +143,49 @@ def _fetch_video_with_retry(vision_info: dict[str, Any], fetch_kwargs: dict[str,
+     raise AssertionError("unreachable")
+ 
+ 
++# Retry the whole realtime decode in RLHFDataset.__getitem__: when decord fails transiently, qwen_vl_utils falls
++# back to torchvision, which may read 0 frames and raise outside _fetch_video_with_retry.
++_REALTIME_DECODE_RETRY_DELAYS = (2.0, 5.0, 10.0)
++
++
++def _decoded_frame_count(decoded: Any) -> Optional[int]:
++    """Frame count of process_video(..., return_fps=True)[0]; None if the layout is unknown."""
++    data = decoded
++    if isinstance(data, tuple) and len(data) == 2:
++        data = data[0]
++    shape = getattr(data, "shape", None)
++    if shape is not None:
++        return int(shape[0]) if len(shape) > 0 else 0
++    if isinstance(data, (list, tuple)):
++        return len(data)
++    return None
++
++
++def _decode_video_with_retry(decode_once, video: Any, delays=None) -> Any:
++    """Call decode_once() (returns (decoded, sample_fps)); on an exception or a 0-frame result wait delays[i] and
++    retry, at most len(delays) times, then re-raise the last error. A successful result is returned untouched."""
++    delays = _REALTIME_DECODE_RETRY_DELAYS if delays is None else tuple(delays)
++    video_path = (video.get("video") or video.get("path")) if isinstance(video, dict) else video
++    attempt = 0
++    while True:
++        try:
++            result = decode_once()
++            if isinstance(result, tuple) and len(result) == 2 and _decoded_frame_count(result[0]) == 0:
++                raise ValueError(f"realtime video decode returned 0 frames for {video_path!r}")
++            return result
++        except Exception as error:
++            if attempt >= len(delays):
++                raise
++            delay = delays[attempt]
++            attempt += 1
++            print(
++                f"[video-decode-retry] retry {attempt}/{len(delays)} in {delay:.0f}s "
++                f"path={video_path!r} error={type(error).__name__}: {str(error)[:200]}",
++                flush=True,
++            )
++            time.sleep(delay)
++
++
+ def collate_fn(features: list[dict[str, Any]]) -> dict[str, Any]:
+     all_keys: set[str] = set()
+     for feature in features:
+@@ -889,15 +966,18 @@ class RLHFDataset(Dataset):
+                 processed_videos = [] if len(videos) != 0 else None  # text-only data
+                 video_kwargs = {"do_sample_frames": False}  # For Qwen3-VL
+                 for video in videos:
+-                    processed_video, _ = process_video(
+-                        video,
+-                        min_pixels=self.video_min_pixels if self.video_min_pixels else 4 * 32 * 32,
+-                        max_pixels=self.video_max_pixels if self.video_max_pixels else 64 * 32 * 32,
+-                        max_frames=self.video_max_frames,
+-                        video_fps=self.video_fps,
+-                        total_pixels=self.video_total_pixels,
+-                        return_fps=True,
+-                    )
++                    def _decode_once(video=video):
++                        return process_video(
++                            video,
++                            min_pixels=self.video_min_pixels if self.video_min_pixels else 4 * 32 * 32,
++                            max_pixels=self.video_max_pixels if self.video_max_pixels else 64 * 32 * 32,
++                            max_frames=self.video_max_frames,
++                            video_fps=self.video_fps,
++                            total_pixels=self.video_total_pixels,
++                            return_fps=True,
++                        )
++
++                    processed_video, _ = _decode_video_with_retry(_decode_once, video)
+                     processed_videos.append(processed_video)
+ 
+             # Handle video_metadata for Qwen3-VL
+diff --git a/verl/utils/logger/logger.py b/verl/utils/logger/logger.py
+index 17cd819..21b81e8 100755
+--- a/verl/utils/logger/logger.py
++++ b/verl/utils/logger/logger.py
+@@ -42,6 +42,23 @@ if is_package_available("swanlab"):
+     import swanlab  # type: ignore
+ 
+ 
++def _to_py(o):
++    """json default for numpy / torch scalars and arrays (the metric reducer returns np.float32)."""
++    item = getattr(o, "item", None)
++    if callable(item):
++        try:
++            return item()
++        except Exception:
++            pass
++    tolist = getattr(o, "tolist", None)
++    if callable(tolist):
++        try:
++            return tolist()
++        except Exception:
++            pass
++    return str(o)
++
++
+ class Logger(ABC):
+     @abstractmethod
+     def __init__(self, config: dict[str, Any]) -> None: ...
+@@ -77,7 +94,7 @@ class FileLogger(Logger):
+ 
+     def log(self, data: dict[str, Any], step: int) -> None:
+         with open(os.path.join(self.config["trainer"]["save_checkpoint_path"], "experiment_log.jsonl"), "a") as f:
+-            f.write(json.dumps({"step": step, **unflatten_dict(data)}) + "\n")
++            f.write(json.dumps({"step": step, **unflatten_dict(data)}, default=_to_py) + "\n")
+ 
+ 
+ class MlflowLogger(Logger):
+diff --git a/verl/utils/multimodal_contract.py b/verl/utils/multimodal_contract.py
+index 6be578a..1407381 100755
+--- a/verl/utils/multimodal_contract.py
++++ b/verl/utils/multimodal_contract.py
+@@ -374,6 +374,23 @@ def self_describe_video_metadata(metadata: Any, frames: Any) -> dict[str, Any]:
+         else:
+             duration = float(num_frames)
+ 
++    # Timestamp fix (VERL_VIDEO_TS_FIX=1, on in all our runs): the frame timestamps the processor renders become
++    # original frame index / original fps, the same values qwen-vl-utils gives at evaluation time. The default
++    # below (fps = n / duration with indices 0..n-1) compresses the time axis by (n-1)/n and drops the rounding of
++    # the sampled indices (up to 4.6 s off at the end of a video with 128 frames). The frame count is unchanged.
++    if (os.environ.get("VERL_VIDEO_TS_FIX", "0") == "1" and fps_valid and raw_indices is not None
++            and hasattr(raw_indices, "__len__") and len(raw_indices) == num_frames):
++        idx = raw_indices.tolist() if hasattr(raw_indices, "tolist") else list(raw_indices)
++        fixed: dict[str, Any] = {
++            "fps": float(raw_fps),
++            "frames_indices": [int(round(float(x))) for x in idx],
++            "total_num_frames": num_frames,
++            "duration": float(duration),
++        }
++        for key in ("width", "height", "video_backend"):
++            if key in base and base[key] is not None:
++                fixed[key] = base[key]
++        return fixed
+     sample_fps = num_frames / duration if duration > 0 else (float(raw_fps) if fps_valid else 2.0)
+     normalized: dict[str, Any] = {
+         "fps": float(sample_fps),
+diff --git a/verl/utils/source_sampling.py b/verl/utils/source_sampling.py
+new file mode 100644
+index 0000000..b0c0b75
+--- /dev/null
++++ b/verl/utils/source_sampling.py
+@@ -0,0 +1,208 @@
++# -*- coding: utf-8 -*-
++"""Two-level per-row sampling for the RL stage (dataset share alpha_d x within-dataset weight beta_i).
++
++Switch: VERL_SOURCE_SAMPLE_WEIGHTS=1 (default 0 = the upstream RandomSampler, unchanged). Only the RL data loader
++(create_dataloader with data.group_by_task=false) reads it.
++
++Row probability
++    p_i = alpha_{d(i)} * beta_i / sum_{j in d(i)} beta_j
++so the within-dataset weights never change the share of a dataset.
++  * Dataset d of a row comes from its "source" field: anet / sta / qvh / tacos / replay, anything else is "other".
++    The plain names written by data/prepare_data.py are expected ("anet", "anet_xxx", ...); a build tag in
++    front of the name ("ab1_anet") is ignored, so untouched pools give the same datasets.
++  * Dataset shares alpha_d: VERL_SOURCE_SAMPLE_ALPHA='{"anet":0.34,"sta":0.33,"qvh":0.33}' gives them directly (it must
++    cover every dataset present in the pool; normalised to 1). Without it, alpha_d is proportional to n_d * m_d with
++    m = {tacos: 0.5, qvh: 1.5, others: 1} (n_d = rows of that dataset in the pool).
++  * Within-dataset weight beta_i: 2 for an ActivityNet single-query row (problem_type temporal_grounding) whose
++    ground-truth length is below 10% of the video duration, 1 for every other row.
++  * Paragraph rows (temporal_grounding_paragraph) are not allowed in the RL pool (the reward router has no adapter).
++Sampling: every epoch draws len(pool) indices with replacement from p using torch.Generator(seed + epoch)
++(torch.multinomial; the same distribution as WeightedRandomSampler). Sampling happens in the driver's DataLoader, so all
++ranks see the same batches; the same seed gives the same indices. state_dict / load_state_dict (epoch and indices
++already served in this epoch) let StatefulDataLoader resume.
++Logging: sampler.sampling_metrics() is merged into the per-step metrics: source_sample/alpha_<d>, source_sample/n_<d>,
++source_sample/got_share_<d>, source_sample/anet_short_n, source_sample/anet_short_share_in_anet (expected) and
++source_sample/got_anet_short_share_in_anet (drawn).
++"""
++from __future__ import annotations
++
++import json
++import os
++import re
++from typing import Any, Iterable, Mapping, Optional
++
++import torch
++from torch.utils.data import Sampler
++
++ENV = "VERL_SOURCE_SAMPLE_WEIGHTS"
++ENV_ALPHA = "VERL_SOURCE_SAMPLE_ALPHA"
++DOMAINS = ("anet", "sta", "qvh", "tacos", "replay", "other")
++DOMAIN_MULT = {"tacos": 0.5, "qvh": 1.5}
++SHORT_FRAC = 0.10
++SHORT_BETA = 2.0
++_TAG = re.compile(r"^[a-z]+\d+_")  # optional build tag in front of the dataset name
++
++
++def enabled(env: Optional[Mapping[str, str]] = None) -> bool:
++    raw = str((os.environ if env is None else env).get(ENV, "0")).strip().lower()
++    if raw in ("1", "true", "on", "yes"):
++        return True
++    if raw in ("", "0", "false", "off", "no"):
++        return False
++    raise ValueError(f"{ENV}={raw!r} is not understood; use 0 or 1")
++
++
++def _source(row: Mapping[str, Any]) -> str:
++    return _TAG.sub("", str(row.get("source") or ""))
++
++
++def row_domain(row: Mapping[str, Any]) -> str:
++    if str(row.get("problem_type") or "") == "temporal_grounding_paragraph":
++        raise ValueError(f"paragraph rows are not allowed in the RL pool: {row.get('problem_id')!r}")
++    src = _source(row)
++    for d in ("anet", "sta", "qvh", "tacos", "replay"):
++        if src.startswith(d):
++            return d
++    return "other"
++
++
++def _gt_len(row: Mapping[str, Any]) -> Optional[float]:
++    a = row.get("answer")
++    try:
++        v = json.loads(a) if isinstance(a, str) else a
++        if isinstance(v, (list, tuple)) and len(v) == 2 and all(isinstance(x, (int, float)) for x in v):
++            return abs(float(v[1]) - float(v[0]))
++    except (TypeError, ValueError):
++        pass
++    g = row.get("gt_len")
++    try:
++        return float(g) if g is not None else None
++    except (TypeError, ValueError):
++        return None
++
++
++def is_anet_short(row: Mapping[str, Any]) -> bool:
++    if not (_source(row).startswith("anet") and str(row.get("problem_type") or "") == "temporal_grounding"):
++        return False
++    length = _gt_len(row)
++    try:
++        duration = float(row.get("duration"))
++    except (TypeError, ValueError):
++        return False
++    return length is not None and duration > 0 and length / duration < SHORT_FRAC
++
++
++def row_beta(row: Mapping[str, Any]) -> float:
++    return SHORT_BETA if is_anet_short(row) else 1.0
++
++
++def compute_alpha(counts: Mapping[str, int], alpha_json: Optional[str] = None) -> dict:
++    present = [d for d in DOMAINS if counts.get(d, 0) > 0]
++    if alpha_json:
++        given = {k: float(v) for k, v in json.loads(alpha_json).items()}
++        missing = [d for d in present if d not in given]
++        if missing:
++            raise ValueError(f"{ENV_ALPHA} has no share for datasets present in the pool: {missing}")
++        raw = {d: max(0.0, given[d]) for d in present}
++    else:
++        raw = {d: counts[d] * DOMAIN_MULT.get(d, 1.0) for d in present}
++    total = sum(raw.values())
++    if total <= 0:
++        raise ValueError("dataset shares must sum to a positive number")
++    return {d: raw[d] / total for d in present}
++
++
++def compute_probs(rows: Iterable[Mapping[str, Any]], alpha_json: Optional[str] = None):
++    rows = list(rows)
++    dom = [row_domain(r) for r in rows]
++    beta = [row_beta(r) for r in rows]
++    short = [is_anet_short(r) for r in rows]
++    counts, bsum = {}, {}
++    for d, b in zip(dom, beta):
++        counts[d] = counts.get(d, 0) + 1
++        bsum[d] = bsum.get(d, 0.0) + b
++    alpha = compute_alpha(counts, alpha_json)
++    p = torch.tensor([alpha[d] * b / bsum[d] for d, b in zip(dom, beta)], dtype=torch.float64)
++    info = dict(alpha=alpha, counts=counts, bsum=bsum, dom=dom, short=short)
++    return p, info
++
++
++class SourceWeightedSampler(Sampler):
++    def __init__(self, probs, info: Mapping[str, Any], seed: int, num_samples: Optional[int] = None):
++        p = torch.as_tensor(probs, dtype=torch.float64)
++        if p.numel() == 0 or not torch.all(p >= 0) or float(p.sum()) <= 0:
++            raise ValueError("probabilities must be non-negative with a positive sum")
++        self.p = p / p.sum()
++        self.info = info
++        self.seed = int(seed)
++        self.n = int(num_samples or p.numel())
++        self.epoch, self._yielded, self._skip = 0, 0, 0
++        self._got = {d: 0 for d in DOMAINS}
++        self._got_short = 0
++
++    def __len__(self):
++        return self.n
++
++    def indices(self, epoch: int) -> list:
++        g = torch.Generator().manual_seed(self.seed + int(epoch))
++        return torch.multinomial(self.p, self.n, replacement=True, generator=g).tolist()
++
++    def __iter__(self):
++        idx = self.indices(self.epoch)
++        start, self._skip = self._skip, 0
++        self._yielded = start
++        dom, short = self.info["dom"], self.info["short"]
++        for i in idx[start:]:
++            self._yielded += 1
++            self._got[dom[i]] += 1
++            self._got_short += int(short[i])
++            yield i
++        self.epoch += 1
++        self._yielded = 0
++
++    def state_dict(self):
++        return {"epoch": self.epoch, "yielded": self._yielded, "seed": self.seed, "n": self.n,
++                "got": dict(self._got), "got_short": self._got_short}
++
++    def load_state_dict(self, sd):
++        if int(sd.get("seed", self.seed)) != self.seed or int(sd.get("n", self.n)) != self.n:
++            raise ValueError(f"sampler state does not match this run: {sd} vs seed={self.seed} n={self.n}")
++        self.epoch, self._skip = int(sd["epoch"]), int(sd["yielded"])
++        self._got.update({k: int(v) for k, v in (sd.get("got") or {}).items()})
++        self._got_short = int(sd.get("got_short", 0))
++
++    def sampling_metrics(self) -> dict:
++        a, c, bs = self.info["alpha"], self.info["counts"], self.info["bsum"]
++        tot = max(1, sum(self._got.values()))
++        out = {}
++        for d in a:
++            out[f"source_sample/alpha_{d}"] = a[d]
++            out[f"source_sample/n_{d}"] = float(c[d])
++            out[f"source_sample/got_share_{d}"] = self._got[d] / tot
++        n_short = sum(self.info["short"])
++        out["source_sample/anet_short_n"] = float(n_short)
++        if "anet" in a:
++            out["source_sample/anet_short_share_in_anet"] = SHORT_BETA * n_short / bs["anet"]
++            out["source_sample/got_anet_short_share_in_anet"] = self._got_short / max(1, self._got["anet"])
++        return out
++
++    def histogram_text(self) -> str:
++        a, c = self.info["alpha"], self.info["counts"]
++        nat = sum(c.values())
++        s = "; ".join(f"{d}: n={c[d]} natural share={c[d] / nat:.3f} alpha={a[d]:.3f}" for d in a)
++        m = self.sampling_metrics()
++        if "anet" in a:
++            s += (f" | ActivityNet short events n={int(m['source_sample/anet_short_n'])}"
++                  f" natural share in anet={m['source_sample/anet_short_n'] / c['anet']:.3f}"
++                  f" -> weighted share in anet={m['source_sample/anet_short_share_in_anet']:.3f}")
++        return s
++
++
++def make_sampler(dataset, seed: int) -> SourceWeightedSampler:
++    """dataset = RLHFDataset; reads its raw rows (no video decoding)."""
++    base = getattr(dataset, "dataset", dataset)
++    p, info = compute_probs((base[i] for i in range(len(base))), os.environ.get(ENV_ALPHA) or None)
++    sampler = SourceWeightedSampler(p, info, seed)
++    print(f"[source_sample] {ENV}=1: two-level sampling with replacement (seed {seed}); {sampler.histogram_text()}",
++          flush=True)
++    return sampler
+diff --git a/verl/utils/video_block_sampler.py b/verl/utils/video_block_sampler.py
+new file mode 100644
+index 0000000..499bbe9
+--- /dev/null
++++ b/verl/utils/video_block_sampler.py
+@@ -0,0 +1,179 @@
++# -*- coding: utf-8 -*-
++"""Video-block sampler for the SFT stages: rows of the same video are drawn next to each other.
++
++Switch: VERL_VIDEO_BLOCK_K = K > 0 (rows per block, we use 8); unset or 0 = the upstream sampler. Read by
++create_dataloader in the non-grouped branch, after the per-source sampler.
++
++Unweighted (VERL_VIDEO_BLOCK_WEIGHTS=0, soft-target SFT): every epoch, the rows of each video are shuffled and cut into
++blocks of at most K rows, all blocks are shuffled and emitted one after the other, so every row is seen exactly once
++per epoch. random.Random(seed * 1000003 + epoch).
++Weighted (VERL_VIDEO_BLOCK_WEIGHTS=1, first SFT stage): row weights p_i follow verl/utils/source_sampling.py with the
++default dataset shares (proportional to rows x {tacos 0.5, qvh 1.5, others 1}) and weight 2 for short ActivityNet
++single-query rows. Video weight w_v = sum of its p_i; a draw of video v emits m_v = min(K, n_v) of its rows (sampled
++without replacement inside the video by p_i), and videos are drawn with probability proportional to w_v / m_v, so the
++expected share of every video (and dataset) is w_v. torch.Generator(seed + epoch) for the video draws.
++A row's video is the string form of the first entry of its video column (rows without video form their own block).
++state_dict / load_state_dict (epoch and indices already served) let StatefulDataLoader resume.
++"""
++from __future__ import annotations
++
++import os
++import random
++from collections import defaultdict
++from typing import Any, Mapping, Optional
++
++import torch
++from torch.utils.data import Sampler
++
++from . import source_sampling
++
++ENV_K = "VERL_VIDEO_BLOCK_K"
++ENV_W = "VERL_VIDEO_BLOCK_WEIGHTS"
++
++
++def k_rows(env: Optional[Mapping[str, str]] = None) -> int:
++    raw = str((os.environ if env is None else env).get(ENV_K, "0")).strip()
++    return int(raw) if raw else 0
++
++
++def enabled(env: Optional[Mapping[str, str]] = None) -> bool:
++    return k_rows(env) > 0
++
++
++def weights_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
++    return str((os.environ if env is None else env).get(ENV_W, "0")).strip().lower() in ("1", "true", "on", "yes")
++
++
++def _domain(row: Mapping[str, Any]) -> str:
++    """dataset of a row (paragraph rows are allowed here, unlike in the RL sampler)"""
++    src = source_sampling._source(row)
++    for d in ("anet", "sta", "qvh", "tacos", "replay"):
++        if src.startswith(d):
++            return d
++    return "other"
++
++
++def _beta(row: Mapping[str, Any]) -> float:
++    """2 for an ActivityNet single-query row whose window is shorter than 10% of the video, else 1"""
++    if not (source_sampling._source(row).startswith("anet") and str(row.get("problem_type") or "") == "temporal_grounding"):
++        return 1.0
++    import json
++
++    length = None
++    a = row.get("answer")
++    try:
++        v = json.loads(a) if isinstance(a, str) else a
++        if isinstance(v, (list, tuple)) and len(v) == 2:
++            length = abs(float(v[1]) - float(v[0]))
++    except (TypeError, ValueError):
++        length = None
++    try:
++        duration = float(row.get("duration"))
++    except (TypeError, ValueError):
++        return 1.0
++    return source_sampling.SHORT_BETA if (length is not None and duration > 0 and length / duration < source_sampling.SHORT_FRAC) else 1.0
++
++
++def row_probs(rows) -> tuple:
++    dom = [_domain(r) for r in rows]
++    beta = [_beta(r) for r in rows]
++    cnt, bsum = defaultdict(int), defaultdict(float)
++    for d, b in zip(dom, beta):
++        cnt[d] += 1
++        bsum[d] += b
++    raw = {d: cnt[d] * source_sampling.DOMAIN_MULT.get(d, 1.0) for d in cnt}
++    s = sum(raw.values())
++    alpha = {d: raw[d] / s for d in raw}
++    p = [alpha[d] * b / bsum[d] for d, b in zip(dom, beta)]
++    return p, dom, alpha
++
++
++class VideoBlockSampler(Sampler):
++    def __init__(self, video_ids, K: int, seed: int, probs=None, num_samples: Optional[int] = None):
++        self.K = int(K)
++        self.seed = int(seed)
++        self.n = int(num_samples or len(video_ids))
++        self.rows_of: dict = defaultdict(list)
++        self.order: list = []
++        for i, v in enumerate(video_ids):
++            if v not in self.rows_of:
++                self.order.append(v)
++            self.rows_of[v].append(i)
++        self.probs = None if probs is None else [float(x) for x in probs]
++        self.epoch, self._yielded, self._skip = 0, 0, 0
++
++    def __len__(self):
++        return self.n
++
++    def indices(self, epoch: int) -> list:
++        rng = random.Random(self.seed * 1000003 + int(epoch))
++        if self.probs is None:
++            blocks = []
++            for v in self.order:
++                ix = self.rows_of[v][:]
++                rng.shuffle(ix)
++                for s in range(0, len(ix), self.K):
++                    blocks.append(ix[s:s + self.K])
++            rng.shuffle(blocks)
++            out = [i for b in blocks for i in b]
++            return out[: self.n]
++        vids = self.order
++        w = [sum(self.probs[i] for i in self.rows_of[v]) for v in vids]
++        m = [min(self.K, len(self.rows_of[v])) for v in vids]
++        q = torch.tensor([wi / mi for wi, mi in zip(w, m)], dtype=torch.float64)
++        g = torch.Generator().manual_seed(self.seed + int(epoch))
++        out: list = []
++        while len(out) < self.n:
++            draws = torch.multinomial(q, max(1, (self.n - len(out)) // 2 + 1), replacement=True, generator=g).tolist()
++            for vi in draws:
++                ix = self.rows_of[vids[vi]]
++                if len(ix) <= self.K:
++                    pick = ix[:]
++                    rng.shuffle(pick)
++                else:  # K rows without replacement, weighted by p_i (Efraimidis-Spirakis keys)
++                    keys = sorted(ix, key=lambda i: -(rng.random() ** (1.0 / max(self.probs[i], 1e-30))))
++                    pick = keys[: self.K]
++                out.extend(pick)
++                if len(out) >= self.n:
++                    break
++        return out[: self.n]
++
++    def __iter__(self):
++        idx = self.indices(self.epoch)
++        start, self._skip = self._skip, 0
++        self._yielded = start
++        for i in idx[start:]:
++            self._yielded += 1
++            yield i
++        self.epoch += 1
++        self._yielded = 0
++
++    def state_dict(self):
++        return {"epoch": self.epoch, "yielded": self._yielded, "seed": self.seed, "n": self.n, "K": self.K,
++                "weighted": self.probs is not None}
++
++    def load_state_dict(self, sd):
++        if int(sd.get("seed", self.seed)) != self.seed or int(sd.get("n", self.n)) != self.n or int(sd.get("K", self.K)) != self.K:
++            raise ValueError(f"sampler state does not match this run: {sd} vs seed={self.seed} n={self.n} K={self.K}")
++        self.epoch, self._skip = int(sd["epoch"]), int(sd["yielded"])
++
++
++def make_sampler(dataset, config) -> VideoBlockSampler:
++    """dataset = RLHFDataset; reads its raw rows (no video decoding)."""
++    base = getattr(dataset, "dataset", dataset)
++    vkey = getattr(config, "video_key", "videos")
++    rows = [base[i] for i in range(len(base))]
++    vids = []
++    for i, r in enumerate(rows):
++        v = r.get(vkey) if isinstance(r, Mapping) else None
++        vids.append(str(v[0]) if isinstance(v, (list, tuple)) and v else f"__row{i}")
++    K = k_rows()
++    if weights_enabled():
++        p, _, alpha = row_probs(rows)
++        sampler = VideoBlockSampler(vids, K, config.seed, probs=p)
++        note = "weighted, dataset shares " + ", ".join(f"{d}:{a:.3f}" for d, a in sorted(alpha.items()))
++    else:
++        sampler = VideoBlockSampler(vids, K, config.seed)
++        note = "unweighted (every row once per epoch)"
++    print(f"[video_block] K={K} seed {config.seed}; {len(vids)} rows / {len(sampler.order)} videos; {note}", flush=True)
++    return sampler
+diff --git a/verl/workers/reward/function.py b/verl/workers/reward/function.py
+index 32da5e0..7b8d1c0 100755
+--- a/verl/workers/reward/function.py
++++ b/verl/workers/reward/function.py
+@@ -103,6 +103,42 @@ def _apply_oracle_reward_control(
+     return score
+ 
+ 
++# Per-source reward telemetry: mean overall / iou per pool "source" over on-policy rows (oracle rows excluded).
++# Metrics only; the reward tensor is untouched. A missing "source" column or a length mismatch disables it.
++_BY_SOURCE_KEYS = ("overall", "iou")
++
++
++def _is_number(value) -> bool:
++    if isinstance(value, bool):
++        return False
++    if isinstance(value, (int, float)):
++        return True
++    try:
++        import numpy as _np
++
++        return isinstance(value, _np.number) and not isinstance(value, _np.bool_)
++    except Exception:
++        return False
++
++
++def _append_by_source_metrics(data: DataProto, scores, is_oracle_rows, reward_metrics: defaultdict) -> None:
++    srcs = data.non_tensor_batch.get("source")
++    if srcs is None:
++        return
++    n = len(scores)
++    if len(srcs) != n or len(is_oracle_rows) != n:
++        return
++    for i in range(n):
++        if bool(is_oracle_rows[i]):
++            continue
++        score = scores[i]
++        if not isinstance(score, dict):
++            continue
++        for key in _BY_SOURCE_KEYS:
++            if key in score and _is_number(score[key]):
++                reward_metrics[f"by_source/{srcs[i]}/{key}"].append(float(score[key]))
++
++
+ SequentialRewardFunction = Callable[[RewardInput], RewardScore]
+ 
+ BatchRewardFunction = Callable[[list[RewardInput]], list[RewardScore]]
+@@ -156,6 +192,7 @@ class SequentialFunctionRewardManagerMixin:
+     def compute_reward_sequential(self, data: DataProto) -> Tuple[torch.Tensor, dict[str, list[float]]]:
+         reward_tensor = torch.zeros_like(data.batch["responses"], dtype=torch.float32)
+         reward_metrics = defaultdict(list)
++        seq_scores = []
+         prompt_ids = data.batch.get("prompts", None)
+         response_ids = data.batch["responses"]
+         response_length = torch.sum(data.batch["response_mask"], dim=-1)
+@@ -174,7 +211,11 @@ class SequentialFunctionRewardManagerMixin:
+             reward_tensor[i, cur_response_length - 1] = score["overall"]
+             for key, value in score.items():
+                 reward_metrics[key].append(value)
++            seq_scores.append(score)
+ 
++        _append_by_source_metrics(
++            data, seq_scores, data.non_tensor_batch.get("is_oracle_row", [False] * len(data)), reward_metrics
++        )
+         return reward_tensor, reward_metrics
+ 
+ 
+@@ -208,6 +249,7 @@ class BatchFunctionRewardManagerMixin:
+             for key, value in score.items():
+                 reward_metrics[key].append(value)
+ 
++        _append_by_source_metrics(data, scores, is_oracle_rows, reward_metrics)
+         return reward_tensor, reward_metrics
+ 
+ 
+diff --git a/verl/workers/rollout/vllm_rollout_spmd.py b/verl/workers/rollout/vllm_rollout_spmd.py
+index 8442267..12f0682 100755
+--- a/verl/workers/rollout/vllm_rollout_spmd.py
++++ b/verl/workers/rollout/vllm_rollout_spmd.py
+@@ -12,6 +12,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import json
+ import os
+ from contextlib import contextmanager
+ from typing import Any, Optional, Union
+@@ -163,6 +164,12 @@ class vLLMRollout(BaseRollout):
+             if config.limit_images:
+                 engine_kwargs["limit_mm_per_prompt"] = {"image": config.limit_images, "video": 1}
+ 
++        # Extra vLLM engine arguments as JSON, e.g. VERL_VLLM_ENGINE_KWARGS='{"async_scheduling": false}'.
++        # Keys set explicitly below are not overridden. Our runs disable async scheduling (an occasional hang
++        # with vLLM 0.19.1); it does not change the sampled tokens.
++        for _k, _v in json.loads(os.environ.get("VERL_VLLM_ENGINE_KWARGS", "{}") or "{}").items():
++            engine_kwargs.setdefault(_k, _v)
++
+         kv_cache_dtype = str(getattr(config, "kv_cache_dtype", "auto") or "auto").lower()
+         if kv_cache_dtype not in {"auto", "fp8", "fp8_e5m2", "fp8_e4m3"}:
+             raise ValueError(

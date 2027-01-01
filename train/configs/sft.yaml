@@ -1,0 +1,112 @@
+# Both SFT stages (Qwen3-VL-8B, 4 GPUs). Paths, learning rate and schedule come from train/sft.sh and
+# train/soft_target_sft.sh. The algorithm block belongs to OraRL's RL loss and is not used here.
+data:
+  train_files: ${oc.env:TRIAD_SFT_TRAIN}
+  val_files: ${oc.env:TRIAD_SFT_TRAIN}            # not read (no validation in SFT)
+  prompt_key: problem
+  answer_key: answer
+  image_key: images
+  video_key: videos
+  image_dir: ${oc.env:TRIAD_VIDEO_ROOT,null}
+  dataloader_num_workers: 16
+  video_max_pixels: 786432
+  video_min_pixels: 4096
+  video_max_frames: 768
+  video_fps: 2
+  video_total_pixels: 14680064
+  min_pixels: 4096
+  image_max_pixels: 1048576
+  use_preprocessed_videos: false
+  video_source_mode: realtime_only
+  preprocessed_video_dir: null
+  inline_video_tensors: true
+  max_prompt_length: 24576
+  max_response_length: 1024
+  val_batch_size: 16
+  format_prompt: ${oc.env:TRIAD_PROMPT_TEMPLATE}  # train/configs/prompt_passthrough.jinja
+  override_chat_template: null
+  enable_thinking: false
+  response_prefix: ""
+  shuffle: true
+  group_by_task: false
+  group_by_task_key: problem_type
+  filter_overlong_prompts: false
+
+algorithm:
+  name: orarl
+  adv_estimator: grpo
+  scale_rewards: false
+  oracle_injection: true
+  oracle_injection_mode: append
+  oracle_builder: orarl.rewards:build_oracle_response_from_ground_truth
+  oracle_log_exclude: true
+  directional_gain: true
+  directional_gain_gamma: 0.25
+  directional_gain_positive_only: true
+  directional_gain_recenter: true
+  detached_oracle_advantage: true
+  detached_oracle_advantage_scale: 2.0
+  detached_oracle_use_directional_gain: false
+  detached_oracle_match_best_ratio: 1.2
+  detached_oracle_match_best_min: 0.05
+  detached_oracle_match_best_max: 1.0
+  oracle_reward_gate_beta: 2.0
+  selection_prune_ratio: 0.5
+  selection_keep_oracle: true
+  selection_positive_quota: 1
+  selection_negative_quota: 2
+  selection_strict_sign_balance: true
+  post_selection_recenter: true
+  post_selection_rms_match: true
+  post_selection_rms_min_scale: 0.25
+  disable_kl: true
+  use_kl_loss: false
+  kl_penalty: low_var_kl
+  kl_coef: 0.0
+
+worker:
+  actor:
+    micro_batch_size_per_device_for_update: 1
+    micro_batch_size_per_device_for_experience: 1
+    max_grad_norm: 1.0
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.2                          # inactive: the probability ratio is 1 in SFT
+    padding_free: true
+    dynamic_batching: false
+    max_token_len_per_gpu: 32768
+    ulysses_size: 1
+    use_torch_compile: false
+    model:
+      model_path: ${oc.env:TRIAD_INIT_MODEL}
+      tokenizer_path: ${oc.env:TRIAD_INIT_MODEL}
+      enable_gradient_checkpointing: true
+      trust_remote_code: false
+      freeze_vision_tower: true
+      train_vision_merger: false
+    optim:
+      betas: [0.9, 0.999]
+      weight_decay: 0.0
+      strategy: adamw
+    fsdp:
+      torch_dtype: fp32
+      mp_param_dtype: bf16
+      mp_reduce_dtype: fp32
+      mp_buffer_dtype: fp32
+      enable_full_shard: true
+      enable_cpu_offload: false
+      enable_rank0_init: true
+      use_orig_params: false
+    offload:
+      offload_params: false
+      offload_optimizer: false
+
+  reward:
+    reward_function: orarl.rewards:compute_score   # used to check every target (format 1, IoU 1)
+    reward_function_kwargs: {}
+
+trainer:
+  project_name: TRIAD
+  logger: ["console"]
+  nnodes: 1
+  n_gpus_per_node: 4
+  save_checkpoint_path: ${oc.env:TRIAD_SFT_OUT}
