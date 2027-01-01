@@ -12,7 +12,7 @@ img{height:auto}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 .skip{position:absolute;left:12px;top:-60px;background:var(--ink);color:#fff;padding:8px 14px;border-radius:6px;z-index:50}.skip:focus{top:10px}
 .nav{position:sticky;top:0;z-index:20;background:white;border-bottom:1px solid var(--line)}
-.nav::after{content:"";position:absolute;inset:auto 0 -1px;height:3px;background:linear-gradient(90deg,var(--one),var(--all),var(--high));transform-origin:left;transform:scaleX(var(--progress,0));pointer-events:none}
+.nav::after{content:"";position:absolute;inset:0 0 auto;height:3px;background:linear-gradient(90deg,var(--one),var(--all),var(--high));transform-origin:left;transform:scaleX(var(--progress,0));pointer-events:none}
 .nav .in{max-width:1120px;margin:auto;padding:8px min(4vw,24px);display:flex;gap:4px;overflow-x:auto;scrollbar-width:none}
 .nav .in::-webkit-scrollbar{display:none}
 .nav a{flex:none;color:var(--ink2);text-decoration:none;font-size:.92rem;padding:6px 10px;border-radius:6px}
