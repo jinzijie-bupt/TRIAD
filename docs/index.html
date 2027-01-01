@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TRIAD: Training and Reading Interval Answer Distributions</title>
+<meta name="description" content="A video language model answers with one interval. TRIAD trains and reads the probabilities behind it, and one model then gives the best moment, every moment and the best clips.">
+<meta name="author" content="Zijie Jin, Shuai Zhao, Haoran Tao, Chaomin Huang">
+<meta name="theme-color" content="#ffffff">
+<link rel="canonical" href="https://jinzijie-bupt.github.io/TRIAD/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="TRIAD: Training and Reading Interval Answer Distributions for Moment Retrieval and Highlight Detection">
+<meta property="og:description" content="One video language model for the best moment, every moment and the best clips.">
+<meta property="og:url" content="https://jinzijie-bupt.github.io/TRIAD/">
+<meta property="og:image" content="https://jinzijie-bupt.github.io/TRIAD/static/img/fig1_teaser.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231F2328'/%3E%3Crect x='5' y='20' width='22' height='5' rx='1' fill='%231A73E8'/%3E%3Crect x='9' y='13.5' width='13' height='5' rx='1' fill='%23F29900'/%3E%3Crect x='12' y='7' width='6' height='5' rx='1' fill='%230F9D8A'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="static/style.css">
+</head>
+<body>
+<a class="skip" href="#abstract">Skip to the abstract</a>
+<nav class="nav" aria-label="Sections"><div class="in">
+  <a class="brand" href="#top">TRIAD</a>
+  <a href="#try">Try it</a><a href="#abstract">Abstract</a><a href="#how">How it works</a><a href="#results">Results</a><a href="#models">Models</a><a href="#cite">Cite</a>
+</div></nav>
+
+<header class="hero" id="top">
+  <h1>TRIAD</h1>
+  <p class="sub">Training and Reading Interval Answer Distributions<br>for Moment Retrieval and Highlight Detection</p>
+  <p class="authors"><span><a href="https://jinzijie-bupt.github.io/">Zijie Jin</a><sup>1</sup></span><span>Shuai Zhao<sup>1,*</sup></span><span>Haoran Tao<sup>2</sup></span><span>Chaomin Huang<sup>3</sup></span></p>
+  <p class="aff"><span><sup>1</sup>Beijing University of Posts and Telecommunications</span><span><sup>2</sup>Institute of Automation, Chinese Academy of Sciences</span><span><sup>3</sup>Peking University</span><span><sup>*</sup>Corresponding author</span></p>
+  <ul class="links">
+    <li><a href="https://github.com/jinzijie-bupt/TRIAD"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 .297c-6.63 0-12 5.373-12 12c0 5.303 3.438 9.8 8.205 11.385c.6.113.82-.258.82-.577c0-.285-.01-1.04-.015-2.04c-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729c1.205.084 1.838 1.236 1.838 1.236c1.07 1.835 2.809 1.305 3.495.998c.108-.776.417-1.305.76-1.605c-2.665-.3-5.466-1.332-5.466-5.93c0-1.31.465-2.38 1.235-3.22c-.135-.303-.54-1.523.105-3.176c0 0 1.005-.322 3.3 1.23c.96-.267 1.98-.399 3-.405c1.02.006 2.04.138 3 .405c2.28-1.552 3.285-1.23 3.285-1.23c.645 1.653.24 2.873.12 3.176c.765.84 1.23 1.91 1.23 3.22c0 4.61-2.805 5.625-5.475 5.92c.42.36.81 1.096.81 2.22c0 1.606-.015 2.896-.015 3.286c0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>Code</a></li>
+    <li><a href="https://huggingface.co/collections/jinzijie-bupt/triad-6b377bb17c7db7e17820f0a5"><img src="static/img/hf.svg" alt="" width="20" height="20">Models</a></li>
+    <li><a href="https://huggingface.co/datasets/jinzijie-bupt/TRIAD-data"><img src="static/img/hf.svg" alt="" width="20" height="20">Data</a></li>
+  </ul>
+</header>
+
+<section class="stage-wrap" id="try" aria-labelledby="try-h">
+  <h2 id="try-h" class="sr">Try it</h2>
+  <p class="lead">Ask a video language model about a video and it writes one interval. Behind that answer is a probability for every interval. Choose a question to see how TRIAD uses them.</p>
+  <div class="stage" id="stage">
+    <div class="ex" id="ex" role="group" aria-label="Example"></div>
+    <div class="grid">
+      <div class="screen">
+        <video id="v" muted loop playsinline preload="metadata"></video>
+        <div class="tc" id="tc" aria-hidden="true"></div>
+      </div>
+      <div class="ask">
+        <p class="q" id="q"></p>
+        <div class="seg" id="seg" role="group" aria-label="Question">
+          <button type="button" data-k="best" aria-pressed="false"><b>Best moment</b><span>one interval</span></button>
+          <button type="button" data-k="list" aria-pressed="false"><b>Every moment</b><span>a ranked list</span></button>
+          <button type="button" data-k="hd" aria-pressed="true"><b>Best clips</b><span>a score every 2&nbsp;s</span></button>
+        </div>
+        <div class="tog" id="tog" role="group" aria-label="Model">
+          <button type="button" data-m="rl" aria-pressed="false">RL start</button><button type="button" data-m="triad" aria-pressed="true">TRIAD</button>
+        </div>
+        <p class="say" id="say" aria-live="polite"></p>
+      </div>
+    </div>
+    <canvas id="pile" role="img" aria-label="Intervals the model could answer with, piled up over the time line of the video. A layer is as thick as its interval is probable."></canvas>
+    <p class="foot">Each layer is one interval the model could write, as thick as it is probable. <span id="credit"></span></p>
+  </div>
+</section>
+
+<section class="film" aria-label="Video overview">
+  <video controls playsinline preload="metadata" poster="static/video/intro_poster.jpg"><source src="static/video/intro.mp4" type="video/mp4"><track kind="captions" srclang="en" label="English" src="static/video/intro.vtt"></video>
+  <p class="foot">TRIAD in 75 seconds, with sound. Whale footage by Adam Fish, <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>, cut and re-timed; flight footage by NASA.</p>
+</section>
+
+<main>
+<ul class="stats">
+  <li><b class="c-all">+4.2</b><span>retrieval mAP on QVHighlights test, 8B, over the RL model TRIAD starts from</span></li>
+  <li><b class="c-high">+2.6</b><span>highlight mAP on the same split, while Recall@1 holds</span></li>
+  <li><b class="c-all">+9.6</b><span>mAP on QV-M², where most queries have several windows, without training on its annotations</span></li>
+  <li><b class="c-one">+6.0, +7.5</b><span>mAP for two public models from the readout alone, over their greedy answers</span></li>
+</ul>
+
+<section id="abstract"><h2>Abstract</h2>
+  <p class="abs">A video language model answers a temporal query with one start and one end time. People also ask for every matching moment, or for the clips most worth watching. Reinforcement learning makes the single interval accurate, but an interval gives the same score to every clip it covers. Since times are written digit by digit, the model already gives every interval a probability. TRIAD trains this distribution toward one target per question. The best moment keeps the model's own answer, and the list spreads probability over all annotated windows. Highlights get a stack of intervals cut from viewers' ratings, and we prove that no distribution separates the clips by a larger margin. Enumerating the digits reads all likely intervals without sampling. On QVHighlights test, TRIAD adds 4.2 retrieval mAP and 2.6 highlight mAP to an RL-trained Qwen3-VL-8B while Recall@1 holds, and 9.6 mAP on QV-M², without training on its annotations. The readout alone adds 6.0 and 7.5 mAP to the greedy answers of two public models on val.</p>
+  <figure><img src="static/img/fig1_teaser.png" width="1900" height="676" alt="Left: a query with two annotated windows and the three questions. Middle: the RL start puts one flat block on a window, TRIAD a stack of intervals. Right: gains of TRIAD in mAP and highlight detection on three benchmarks for two model sizes.">
+  <figcaption><b>One answer cannot rank the clips it covers; a stack of answers can.</b> Left: a QVHighlights query with two annotated windows and its highest-rated clips. Middle: the intervals each model could answer with, piled up. Right: gains over the RL start, with 95% intervals.</figcaption></figure>
+</section>
+
+<section id="how"><h2>How it works</h2>
+  <h3>Training for one answer leaves little to rank with</h3>
+  <div class="two">
+    <p>Reinforcement learning rewards one good interval. Over 400 steps Recall@1 holds, while the ranked list loses 2.3 mAP and the highlights get worse too. An interval that contains the whole window gives all of its clips the same score, so only the probability placed on other intervals can rank them. RL takes that probability away.</p>
+    <figure><img src="static/img/fig2_motivation.png" width="1300" loading="lazy" alt="Left: Recall@1 holds during RL while mAP, HD and HIT@1 fall. Right: highlight quality against the probability on intervals that do not contain the window."></figure>
+  </div>
+
+  <h3>Cut the ratings into a stack of intervals</h3>
+  <p>For highlights, TRIAD cuts viewers' ratings at each level and trains the model toward the intervals above each cut. We prove that no distribution over intervals separates the clips by a larger margin. Drag the bars to rate the clips yourself.</p>
+  <div class="lab" id="lab">
+    <div class="lab-col"><p class="lab-t">your ratings</p><canvas id="rate" role="img" aria-label="Twelve clips with a rating from 0 to 3 each. Drag to change them."></canvas></div>
+    <div class="lab-col"><p class="lab-t">level stack</p><canvas id="cut" role="img" aria-label="The intervals cut from the ratings"></canvas></div>
+    <p class="lab-s" id="lab-s" aria-live="polite"></p>
+    <div class="lab-b"><button type="button" data-r="0,0,1,1,2,3,3,1,1,0,0,0">one peak</button><button type="button" data-r="0,1,3,1,1,3,2,0,0,2,1,0">several peaks</button><button type="button" data-r="0,0,2,2,2,2,2,2,0,0,0,0">flat</button></div>
+  </div>
+
+  <h3>Three instructions, one model</h3>
+  <p>The single answer keeps what RL has learned. The list spreads probability over all annotated windows. The highlights use the level stack. At test time we expand the digits of the start and the end, which gives the probability of every likely interval without sampling.</p>
+  <figure><img src="static/img/fig3_method.png" width="1900" loading="lazy" alt="Three rows, recall, set and highlight. Left: the training target. Middle: one video LLM writes times digit by digit. Right: the intervals under each instruction and the answer read from them.">
+  <figcaption><b>Three targets, one model, one way of reading it.</b> Left: the target of each instruction. Middle: the likeliest answers under the highlight instruction, with their probabilities. Right: each instruction has its own intervals and its own way of reading them.</figcaption></figure>
+</section>
+
+<section id="results"><h2>Results</h2>
+  <div class="tw"><table>
+    <thead><tr><th>QVHighlights test</th><th>R@0.5</th><th>R@0.7</th><th>mAP</th><th>HD</th><th>HIT@1</th></tr></thead>
+    <tbody>
+      <tr><td>RL start, 8B</td><td>81.19</td><td>66.80</td><td>60.34</td><td>44.25</td><td>72.89</td></tr>
+      <tr class="us"><td>TRIAD, 8B</td><td>81.71</td><td>67.64</td><td>64.56</td><td>46.89</td><td>77.63</td></tr>
+      <tr><td>RL start, 4B</td><td>81.52</td><td>66.47</td><td>60.92</td><td>44.49</td><td>73.67</td></tr>
+      <tr class="us"><td>TRIAD, 4B</td><td>82.36</td><td>67.44</td><td>65.19</td><td>46.61</td><td>77.82</td></tr>
+    </tbody></table></div>
+  <p class="note">mAP is moment-retrieval mAP. HD and HIT@1 score highlights at the &ldquo;very good&rdquo; threshold. Both models are read in the same way.</p>
+  <h3>The list finds the other windows, and the scores rank the clips inside them</h3>
+  <figure><img src="static/img/fig4_where.png" width="1900" loading="lazy" alt="Six panels: mAP by number of windows, gain by window length, highlight gain, TVSum, climb under its bound, and mAP by reading time.">
+  <figcaption>TRIAD gains most on queries with several windows and on short windows. Its highlight gain remains when only the clips inside the annotated windows are ranked.</figcaption></figure>
+  <figure><img src="static/img/fig6_qual.png" width="1900" loading="lazy" alt="Four validation queries with viewers' ratings, clip scores and ranked lists of both models.">
+  <figcaption>Clip scores follow the viewers, and the list reaches the other windows. In the last example the list misses the short first window.</figcaption></figure>
+</section>
+
+<section id="models"><h2>Models</h2>
+  <div class="tw"><table class="l">
+    <thead><tr><th>Checkpoint</th><th>Base</th><th>Training</th></tr></thead>
+    <tbody>
+      <tr class="us"><td><a href="https://huggingface.co/jinzijie-bupt/TRIAD-8B">TRIAD-8B</a></td><td>Qwen3-VL-8B</td><td>SFT, RL, three targets</td></tr>
+      <tr><td><a href="https://huggingface.co/jinzijie-bupt/TRIAD-8B-RL-start">TRIAD-8B-RL-start</a></td><td>Qwen3-VL-8B</td><td>SFT, RL</td></tr>
+      <tr class="us"><td><a href="https://huggingface.co/jinzijie-bupt/TRIAD-4B">TRIAD-4B</a></td><td>Qwen3-VL-4B</td><td>SFT, RL, three targets</td></tr>
+      <tr><td><a href="https://huggingface.co/jinzijie-bupt/TRIAD-4B-RL-start">TRIAD-4B-RL-start</a></td><td>Qwen3-VL-4B</td><td>SFT, RL</td></tr>
+      <tr class="us"><td><a href="https://huggingface.co/jinzijie-bupt/TRIAD-TimeLens-8B">TRIAD-TimeLens-8B</a></td><td>TimeLens-8B</td><td>RL, three targets; academic use only</td></tr>
+      <tr><td><a href="https://huggingface.co/jinzijie-bupt/TRIAD-TimeLens-8B-RL-start">TRIAD-TimeLens-8B-RL-start</a></td><td>TimeLens-8B</td><td>RL; academic use only</td></tr>
+    </tbody></table></div>
+  <pre class="code">git clone https://github.com/jinzijie-bupt/TRIAD &amp;&amp; cd TRIAD
+pip install -r requirements.txt
+python demo.py video.mp4 "a woman chops vegetables"</pre>
+</section>
+
+<section id="cite"><h2>BibTeX</h2>
+  <div class="bib"><button type="button" id="copy">Copy</button>
+<pre class="code" id="bib">@article{jin2027triad,
+  title   = {{TRIAD}: Training and Reading Interval Answer Distributions for Moment Retrieval and Highlight Detection},
+  author  = {Jin, Zijie and Zhao, Shuai and Tao, Haoran and Huang, Chaomin},
+  journal = {arXiv preprint},
+  year    = {2027}
+}</pre></div>
+</section>
+</main>
+<footer>Icons: Phosphor (MIT), Simple Icons (CC0), SVG Logos (CC0).</footer>
+<script src="static/data/examples.js"></script>
+<script src="static/main.js"></script>
+</body>
+</html>

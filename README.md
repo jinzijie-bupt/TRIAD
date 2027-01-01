@@ -6,7 +6,6 @@
 
 [jinzijie@bupt.edu.cn](mailto:jinzijie@bupt.edu.cn) · [zhaoshuaiby@bupt.edu.cn](mailto:zhaoshuaiby@bupt.edu.cn)
 
-[![Paper](https://img.shields.io/badge/arXiv-ARXIV_ID-b31b1b)](https://arxiv.org/abs/ARXIV_ID)
 [![Homepage](https://img.shields.io/badge/Homepage-Project-1a73e8)](https://jinzijie-bupt.github.io/TRIAD/)
 [![Models](https://img.shields.io/badge/Hugging%20Face-Models-ffcc4d)](https://huggingface.co/collections/jinzijie-bupt/triad-6b377bb17c7db7e17820f0a5)
 [![Data](https://img.shields.io/badge/Hugging%20Face-Data-ffcc4d)](https://huggingface.co/datasets/jinzijie-bupt/TRIAD-data)
@@ -118,7 +117,7 @@ Training uses [OraRL](https://arxiv.org/abs/2608.20492). We thank the authors of
 @article{jin2027triad,
   title   = {{TRIAD}: Training and Reading Interval Answer Distributions for Moment Retrieval and Highlight Detection},
   author  = {Jin, Zijie and Zhao, Shuai and Tao, Haoran and Huang, Chaomin},
-  journal = {arXiv preprint arXiv:ARXIV_ID},
+  journal = {arXiv preprint},
   year    = {2027}
 }
 ```
