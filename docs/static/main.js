@@ -6,6 +6,49 @@
   var STILL = matchMedia("(prefers-reduced-motion: reduce)").matches;
   var INK = "#1f2328", LINE = "#c9ced6", FONT = "system-ui,-apple-system,Segoe UI,Arial,sans-serif", SERIF = "Georgia,serif";
 
+  /* Keep the reading indicator independent of the video timeline. */
+  var nav = document.querySelector(".nav");
+  var strip = nav.querySelector(".in");
+  var links = Array.from(strip.querySelectorAll('a[href^="#"]'));
+  var sections = links.map(function (link) { return $(link.hash.slice(1)); });
+  var current, frame, lastWidth;
+  function updateNav() {
+    frame = 0;
+    var viewport = document.documentElement.clientHeight;
+    var range = document.documentElement.scrollHeight - viewport;
+    var progress = range > 0 ? Math.min(1, Math.max(0, window.scrollY / range)) : 0;
+    var line = nav.offsetHeight + Math.min(140, viewport * 0.18);
+    var next = links[0];
+    sections.forEach(function (section, i) {
+      if (section.getBoundingClientRect().top <= line) next = links[i];
+    });
+    if (range > 0 && window.scrollY >= range - 1) {
+      // Several anchors can share the last scroll position on tall screens.
+      var target = links.findIndex(function (link) { return link.hash === location.hash; });
+      next = target > 0 && sections[target].getBoundingClientRect().top >= nav.offsetHeight - 1
+        ? links[target] : links[links.length - 1];
+    }
+    nav.style.setProperty("--progress", progress);
+    if (current === next && lastWidth === strip.clientWidth) return;
+    lastWidth = strip.clientWidth;
+    if (current) current.removeAttribute("aria-current");
+    current = next;
+    current.setAttribute("aria-current", "location");
+    if (strip.scrollWidth > strip.clientWidth) {
+      var left = current.getBoundingClientRect().left - strip.getBoundingClientRect().left;
+      strip.scrollBy({left: left + (current.offsetWidth - strip.clientWidth) / 2, behavior: STILL ? "instant" : "smooth"});
+    }
+  }
+  function queueNav() {
+    if (!frame) frame = requestAnimationFrame(updateNav);
+  }
+  window.addEventListener("scroll", queueNav, {passive: true});
+  window.addEventListener("hashchange", queueNav);
+  window.addEventListener("pageshow", queueNav);
+  window.addEventListener("resize", queueNav);
+  if (window.ResizeObserver) new ResizeObserver(queueNav).observe(document.body);
+  queueNav();
+
   function fit(c) {
     var r = Math.min(window.devicePixelRatio || 1, 2), w = c.clientWidth, h = c.clientHeight;
     if (c.width !== Math.round(w * r) || c.height !== Math.round(h * r)) { c.width = Math.round(w * r); c.height = Math.round(h * r); }
