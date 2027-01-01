@@ -8,7 +8,7 @@
 
 [![Paper](https://img.shields.io/badge/arXiv-ARXIV_ID-b31b1b)](https://arxiv.org/abs/ARXIV_ID)
 [![Homepage](https://img.shields.io/badge/Homepage-Project-1a73e8)](https://jinzijie-bupt.github.io/TRIAD/)
-[![Models](https://img.shields.io/badge/Hugging%20Face-Models-ffcc4d)](COLLECTION_URL)
+[![Models](https://img.shields.io/badge/Hugging%20Face-Models-ffcc4d)](https://huggingface.co/collections/jinzijie-bupt/triad-6b377bb17c7db7e17820f0a5)
 [![Data](https://img.shields.io/badge/Hugging%20Face-Data-ffcc4d)](https://huggingface.co/datasets/jinzijie-bupt/TRIAD-data)
 [![License](https://img.shields.io/badge/Code-Apache%202.0-blue)](LICENSE)
 
